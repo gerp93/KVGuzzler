@@ -1835,7 +1835,7 @@ export interface components {
                 coverage: number;
                 cost_estimated: boolean;
             }[];
-            /** @description Every stretch added up; null until there are two readings. When some stretches have `used_kwh` only those are added up (`adjusted`), at what their miles used; the others charged energy in one stretch that was driven in another. */
+            /** @description Every stretch added up; null until there are two readings. When the battery's level is known at two or more reading days (`adjusted`), every stretch from the first such day to the last is added up, with the battery's net change over that span taken out of `kwh` and `cost`, so they are what the miles used; stretches outside the span are left out. */
             totals: {
                 miles: number;
                 kwh: number;
@@ -1845,9 +1845,14 @@ export interface components {
                 adjusted: boolean;
                 /**
                  * Format: date
-                 * @description The first stretch counted when `adjusted`; null otherwise.
+                 * @description The start of the first stretch counted when `adjusted`; null otherwise.
                  */
                 from_day: string | null;
+                /**
+                 * Format: date
+                 * @description The end of the last stretch counted when `adjusted`; null otherwise. Absent from answers of older servers.
+                 */
+                to_day?: string | null;
             } | null;
             /** @description What the meter has used since the latest reading; null with no readings. */
             since_last: {

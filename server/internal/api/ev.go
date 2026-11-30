@@ -43,10 +43,12 @@ type evTotals struct {
 	Cost        *string  `json:"cost"`
 	CostPerMile *string  `json:"cost_per_mile"`
 	MilesPerKWh *float64 `json:"miles_per_kwh"`
-	// Adjusted says the totals are over the stretches whose energy was netted against the battery (kwh and cost are then what the miles used): from
-	// FromDay, the first of them. Without any such stretch they add up every stretch as it was measured.
+	// Adjusted says the totals are over every stretch from the first reading day the car's battery level is known at (FromDay) to the last such day
+	// (ToDay), with the battery's net change over that span taken out of kwh and cost, so they are what the miles used. Stretches before FromDay or after
+	// ToDay are left out. Without two such days the totals add up every stretch as it was measured and FromDay and ToDay are null.
 	Adjusted bool    `json:"adjusted"`
 	FromDay  *string `json:"from_day"`
+	ToDay    *string `json:"to_day"`
 }
 
 // evSince is what the meter has used since the latest reading, which has no miles yet to divide it by. BankedPct and BankedKWh say how much of it went into the
@@ -231,32 +233,67 @@ func (s *Server) evAnswer(ctx context.Context, id string) (evAnswer, error) {
 		}
 	}
 
-	// The totals: over the stretches netted against the battery when there are any (the others charge energy in one stretch and drive it in another), else
-	// over every stretch as measured.
-	adjusted := false
-	for _, iv := range out.Intervals {
-		adjusted = adjusted || iv.UsedCost != nil
-	}
+	// The totals. The battery's change telescopes: the banked percent of consecutive stretches adds up to the battery's level at the end of the span less
+	// its level at the start. So when the car's reports give a level at two or more of the reading days, every stretch from the first such day to the last is
+	// counted, whether or not the days between have a level, and the battery's net change over the span is taken out once. Otherwise every stretch is
+	// added up as it was measured.
 	var miles, kwh float64
 	var cost rates.Money
 	allPriced := true
-	var firstDay *string
-	for i := range out.Intervals {
-		iv := &out.Intervals[i]
-		switch {
-		case adjusted && iv.UsedCost == nil:
-			continue
-		case adjusted:
-			if firstDay == nil {
-				firstDay = &iv.FromDay
+	adjusted := false
+	var firstDay, lastDay *string
+	first, last, pctFirst, pctLast := -1, -1, 0.0, 0.0
+	if havePerPct && len(raw) > 0 {
+		// Boundary i is the start of stretch i; boundary len(raw) is the end of the last one.
+		for i := 0; i <= len(raw); i++ {
+			var t time.Time
+			if i < len(raw) {
+				t = raw[i].from
+			} else {
+				t = raw[i-1].to
 			}
-			miles += iv.Miles
-			kwh += *iv.UsedKWh
-			if c, err := rates.ParseMoney(*iv.UsedCost); err == nil {
-				cost = cost.Add(c)
+			pct, ok := socAt(points, t)
+			if !ok {
+				continue
 			}
-		default:
-			miles += iv.Miles
+			if first < 0 {
+				first, pctFirst = i, pct
+			} else {
+				last, pctLast = i, pct
+			}
+		}
+	}
+	if first >= 0 && last > first {
+		adjusted = true
+		var spanCost rates.Money
+		spanKWh := 0.0
+		for i := first; i < last; i++ {
+			miles += out.Intervals[i].Miles
+			spanKWh += raw[i].kwh
+			if raw[i].priced {
+				spanCost = spanCost.Add(raw[i].cost)
+			} else {
+				allPriced = false
+			}
+		}
+		bankedKWh := (pctLast - pctFirst) * perPct
+		kwh = spanKWh - bankedKWh
+		cost = spanCost
+		if allPriced {
+			// The netted energy is priced at what the span's own charging cost per kWh, else at what the charges cost on average.
+			switch {
+			case spanKWh > 0:
+				cost = spanCost.Sub(spanCost.Div(rates.MoneyFromFloat(spanKWh)).MulFloat(bankedKWh))
+			case chargePrice != nil:
+				cost = spanCost.Sub(chargePrice.MulFloat(bankedKWh))
+			default:
+				allPriced = false
+			}
+		}
+		firstDay, lastDay = &out.Intervals[first].FromDay, &out.Intervals[last-1].ToDay
+	} else {
+		for i := range out.Intervals {
+			miles += out.Intervals[i].Miles
 			kwh += raw[i].kwh
 			if raw[i].priced {
 				cost = cost.Add(raw[i].cost)
@@ -266,7 +303,7 @@ func (s *Server) evAnswer(ctx context.Context, id string) (evAnswer, error) {
 		}
 	}
 	if len(readings) >= 2 {
-		t := evTotals{Miles: miles, KWh: kwh, Adjusted: adjusted, FromDay: firstDay}
+		t := evTotals{Miles: miles, KWh: kwh, Adjusted: adjusted, FromDay: firstDay, ToDay: lastDay}
 		if allPriced {
 			c := cost.String()
 			t.Cost = &c
