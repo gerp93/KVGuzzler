@@ -71,6 +71,7 @@ type bankBody struct {
 		UsedCost    *string  `json:"used_cost"`
 	} `json:"intervals"`
 	Totals *struct {
+		ToDay       *string  `json:"to_day"`
 		Miles       float64  `json:"miles"`
 		KWh         float64  `json:"kwh"`
 		Cost        *string  `json:"cost"`
@@ -176,5 +177,87 @@ func TestADriveOnEnergyBoughtEarlierCostsWhatItUsedFromTheBattery(t *testing.T) 
 	}
 	if iv.UsedKWh == nil || math.Abs(*iv.UsedKWh-3.6) > 1e-6 || iv.UsedCost == nil || *iv.UsedCost != "0.72" {
 		t.Errorf("used = %v kWh, %v, want 3.6 kWh and 0.72", iv.UsedKWh, iv.UsedCost)
+	}
+}
+
+// Odometer days 19, 21, 23, 25 (10 miles each). One 7.2 kWh charge (20 %, 0.36 kWh a percent) on the 20th and a 3.6 kWh one on the 24th; the stretch 21 to 23 has
+// no energy. The battery is reported 45 % at the start of the 19th and 55 % at lastBattery (none when that is zero). The middle reading days have no level:
+// the reports either side of them are more than 12 hours apart and the battery moved between them.
+func evSpanSetup(t *testing.T, f *fordTest, lastBattery time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	patch(t, f.srv.URL+"/api/v1/meters/"+f.meter, `{"ev":true}`)
+	put(t, f.srv.URL+"/api/v1/rates", `{"mode":"one","fixed_rate":"0.20","currency":"USD"}`)
+	day := func(d, h, m int) time.Time { return time.Date(2026, 10, d, h, m, 0, 0, time.UTC) }
+	for s, miles := range map[string]float64{"2026-10-19": 1000, "2026-10-21": 1010, "2026-10-23": 1020, "2026-10-25": 1030} {
+		if err := f.st.SetOdometer(ctx, f.meter, s, miles); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.draw(t, day(20, 10, 0), 60, 7200)
+	f.charge(t, day(20, 10, 0), day(20, 10, 59), pct(40), pct(60), day(20, 9, 50), day(20, 11, 5))
+	f.draw(t, day(24, 10, 0), 30, 7200)
+	f.charge(t, day(24, 10, 0), day(24, 10, 29), pct(50), pct(60), day(24, 9, 50), day(24, 10, 35))
+	if lastBattery.IsZero() {
+		return
+	}
+	// A level at a boundary needs a report on both sides of it close enough in time, so each of the two comes as a trio.
+	for _, r := range []struct {
+		at  time.Time
+		pct float64
+	}{{day(19, 0, 0), 45}, {day(19, 6, 0), 45}, {lastBattery.Add(-6 * time.Hour), 55}, {lastBattery, 55}, {lastBattery.Add(6 * time.Hour), 55}} {
+		if err := f.st.SaveEvBatteryRead(ctx, f.meter, r.at, r.pct); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestTotalsCoverEveryStretchBetweenTheFirstAndLastKnownBatteryLevel(t *testing.T) {
+	f := newFordTest(t)
+	base := f.srv.URL + "/api/v1/meters/" + f.meter
+	evSpanSetup(t, f, time.Date(2026, 10, 25, 0, 0, 0, 0, time.UTC))
+	var got bankBody
+	get(t, base+"/ev", &got)
+	tot := got.Totals
+	if tot == nil || !tot.Adjusted || tot.FromDay == nil || *tot.FromDay != "2026-10-19" || tot.ToDay == nil || *tot.ToDay != "2026-10-25" {
+		t.Fatalf("totals = %+v, want adjusted from 2026-10-19 to 2026-10-25", tot)
+	}
+	// All 30 miles count, though the middle boundaries have no level. 10.8 kWh were charged and the battery rose 10 %: 3.6 kWh is still in it.
+	if tot.Miles != 30 || math.Abs(tot.KWh-7.2) > 0.02 {
+		t.Errorf("miles = %v, kwh = %v, want 30 and 7.2", tot.Miles, tot.KWh)
+	}
+	// 10.8 kWh cost 2.16; the 3.6 kWh in the battery at the span's own 20 cents is 0.72.
+	if tot.Cost == nil || *tot.Cost != "1.44" || tot.CostPerMile == nil || *tot.CostPerMile != "0.048" {
+		t.Errorf("cost = %v, per mile = %v, want 1.44 and 0.048", tot.Cost, tot.CostPerMile)
+	}
+}
+
+func TestTotalsLeaveOutStretchesAfterTheLastKnownBatteryLevel(t *testing.T) {
+	f := newFordTest(t)
+	base := f.srv.URL + "/api/v1/meters/" + f.meter
+	// The last report is at the start of the 23rd, so the 23rd to 25th stretch lies beyond it.
+	evSpanSetup(t, f, time.Date(2026, 10, 23, 0, 0, 0, 0, time.UTC))
+	var got bankBody
+	get(t, base+"/ev", &got)
+	tot := got.Totals
+	if tot == nil || !tot.Adjusted || tot.ToDay == nil || *tot.ToDay != "2026-10-23" || tot.Miles != 20 {
+		t.Fatalf("totals = %+v, want adjusted to 2026-10-23 over 20 miles", tot)
+	}
+	// 7.2 kWh charged in the span, battery up 10 % (3.6 kWh), so 3.6 kWh used; 0.72 of cost.
+	if math.Abs(tot.KWh-3.6) > 0.02 || tot.Cost == nil || *tot.Cost != "0.72" {
+		t.Errorf("kwh = %v, cost = %v, want 3.6 and 0.72", tot.KWh, tot.Cost)
+	}
+}
+
+func TestTotalsWithoutTwoBatteryLevelsAreEveryStretchAsMeasured(t *testing.T) {
+	f := newFordTest(t)
+	base := f.srv.URL + "/api/v1/meters/" + f.meter
+	// No reports of the car's own: the charges' reports are too far from every reading day for a level to be worked out on any of them.
+	evSpanSetup(t, f, time.Time{})
+	var got bankBody
+	get(t, base+"/ev", &got)
+	tot := got.Totals
+	if tot == nil || tot.Adjusted || tot.FromDay != nil || tot.ToDay != nil || tot.Miles != 30 || math.Abs(tot.KWh-10.8) > 0.02 {
+		t.Fatalf("totals = %+v, want every stretch as measured (30 miles, 10.8 kWh)", tot)
 	}
 }
